@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds release packages into dist/: source tarball, .deb, .rpm (when rpmbuild is installed),
-# an Arch PKGBUILD, and SHA256SUMS. The same sources give byte-identical tarball and .deb.
+# an Arch PKGBUILD, and SHA256SUMS. The same sources and tools give byte-identical output.
 #
 # SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
@@ -121,7 +121,9 @@ if command -v rpmbuild >/dev/null; then
     rpmbuild --quiet --nodeps -bb "$work/$NAME.spec" --define "_topdir $work/rpm" \
         --define "_sourcedir $PWD/dist" --define "_rpmdir $PWD/dist" \
         --define "_rpmfilename %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
-        --define "_buildhost reproducible" --define "use_source_date_epoch_as_buildtime 1"
+        --define "_buildhost reproducible" --define "use_source_date_epoch_as_buildtime 1" \
+        --define "clamp_mtime_to_source_date_epoch 1" \
+        --define "build_mtime_policy clamp_to_source_date_epoch"
 else
     echo "skipped .rpm: rpmbuild is not installed" >&2
 fi
