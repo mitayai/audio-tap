@@ -10,7 +10,10 @@ completion=/usr/share/bash-completion/completions/audio-tap
 
 (. /etc/os-release && echo "system: $PRETTY_NAME")
 echo "bash: $BASH_VERSION"
-[ "$(command -v audio-tap)" = /usr/bin/audio-tap ] || fail "audio-tap is not installed in /usr/bin"
+[ -x /usr/bin/audio-tap ] || fail "audio-tap is not installed in /usr/bin"
+# resolved, because some systems list /usr/sbin first and make it a link to /usr/bin
+found=$(command -v audio-tap) || fail "audio-tap is not on the PATH"
+[ "$(readlink -f "$found")" = /usr/bin/audio-tap ] || fail "another audio-tap comes first on the PATH: $found"
 
 for c in pactl paplay parecord pw-link jq ffmpeg column awk timeout date grep; do
     command -v "$c" >/dev/null || fail "required command is missing: $c"
