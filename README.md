@@ -132,6 +132,25 @@ Notes:
   The taps are also gone after a reboot.
 - Recording other people, for example voice chat, may need their consent where you live.
 
+## Building packages
+
+```bash
+packaging/build.sh
+```
+
+This writes to `dist/`: a source tarball, a `.deb`, an Arch `PKGBUILD`, an RPM spec (and the
+`.rpm` itself when `rpmbuild` is installed) and `SHA256SUMS`. To check files against the checksums:
+
+```bash
+cd dist && sha256sum -c SHA256SUMS
+```
+
+Packages install Tab completion for you.
+
+A GitHub Actions workflow builds the packages and installs them in Debian, Ubuntu, Fedora,
+openSUSE Tumbleweed and Arch containers. It checks files, dependencies and Tab completion, not
+audio.
+
 ## Tab completion (bash)
 
 With the `bash-completion` package, then open a new shell:
