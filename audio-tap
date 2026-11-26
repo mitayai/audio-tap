@@ -1,25 +1,38 @@
 #!/usr/bin/env bash
-# audio-tap: a virtual output that passes audio through to the speakers and can be sampled.
-# Nothing is recorded unless "sample" is run. The modules are gone after "stop" or a reboot.
+# audio-tap: samplable virtual audio devices.
+#   out: a virtual output that passes audio through to the speakers
+#   in:  a virtual microphone that mixes your real mic with audio you push into it
+# Nothing is recorded unless "sample" is run. The devices are gone after "stop" or a reboot.
 #
 # Copyright (C) 2026 mitayai
 # SPDX-License-Identifier: GPL-3.0-only
 # Free software under version 3 of the GNU General Public License. No warranty. See LICENSE.
 set -euo pipefail
 
-SINK=audio_tap
+OUT_SINK=audio_tap
+MIC_MIX=audio_tap_mic_mix
+MIC_SOURCE=audio_tap_mic
 
 usage() {
     cat <<EOF
-usage: audio-tap start [--silent]    create the tap (--silent: do not pass audio to the speakers)
-       audio-tap list                list the applications that can be routed right now
-       audio-tap route APP           send an application's audio through the tap
-       audio-tap unroute APP         send it back to the default output
-       audio-tap play FILE           play a sound file into the tap at full level
-       audio-tap sample [SECS] [FILE]  record from the tap to a WAV file and print its level
-       audio-tap status
-       audio-tap stop                move audio back and remove the tap
-       audio-tap completion bash     print the Tab completion script
+usage: audio-tap out COMMAND      the output tap: what applications play
+       audio-tap in COMMAND       the input tap (a virtual microphone): what applications record
+       audio-tap completion bash  print the Tab completion script
+
+Commands for both "out" and "in":
+    list                  list the applications that can be routed right now
+    route APP             move an application onto the tap
+    unroute APP           move it back to the default device
+    play FILE             play a sound file into the tap at full level
+    sample [SECS] [FILE]  record from the tap to a WAV file and print its level
+    status
+    stop                  move applications back and remove the tap
+
+Starting:
+    audio-tap out start [--silent]    --silent: do not pass audio to the speakers
+    audio-tap in start [--no-voice]   --no-voice: do not mix in your real microphone
+
+Anyone listening to an application on the input tap hears what you play into it.
 
 Tab completion for your user (needs the bash-completion package), then open a new shell:
     mkdir -p ~/.local/share/bash-completion/completions
@@ -31,84 +44,268 @@ EOF
 
 die() { echo "audio-tap: $*" >&2; exit 1; }
 
-sink_index() { pactl list short sinks | awk -v s="$SINK" '$2 == s {print $1}'; }
-
-# ids of the modules this script loaded, the loopback first: removing the sink while the
-# loopback still exists lets it grab another source, which makes a burst of feedback
-modules() {
-    pactl list short modules | awk -F'\t' -v s="$SINK" '
-        $3 ~ ("source=" s "\\.monitor( |$)") {print $1}
-        $3 ~ ("sink_name=" s "( |$)") {sinks = sinks $1 "\n"}
-        END {printf "%s", sinks}'
+# sets the variables that differ between the two sides
+select_side() {
+    SIDE=$1
+    if [ "$SIDE" = out ]; then
+        TAP=$OUT_SINK              # device applications are routed to
+        PLAY_SINK=$OUT_SINK        # sink that "play" writes to
+        SAMPLE_FROM=$OUT_SINK.monitor
+        DEVICES=sinks STREAMS=sink-inputs FIELD=sink HEADING=OUTPUT
+        MOVE=move-sink-input DEFAULT_DEVICE=@DEFAULT_SINK@
+    else
+        TAP=$MIC_SOURCE
+        PLAY_SINK=$MIC_MIX
+        SAMPLE_FROM=$MIC_SOURCE
+        DEVICES=sources STREAMS=source-outputs FIELD=source HEADING=INPUT
+        MOVE=move-source-output DEFAULT_DEVICE=@DEFAULT_SOURCE@
+    fi
 }
 
-# playback streams of one application
-streams_of() {
-    pactl -f json list sink-inputs | jq -r --arg a "$1" '.[] | select(.properties["application.name"] == $a) | .index'
+# index of the tap device, empty when it is not running
+tap_index() { pactl list short "$DEVICES" | awk -v s="$TAP" '$2 == s {print $1}'; }
+
+require_running() { [ -n "$(tap_index)" ] || die "not running, use: audio-tap $SIDE start"; }
+
+# application streams on this side as JSON, without this script's own player and recorder
+app_streams() {
+    pactl -f json list "$STREAMS" | jq '
+        [.[] | select((.properties["application.name"] // "") as $a
+                      | $a != "" and ($a | startswith("audio-tap-") | not))]'
 }
 
 move_app() {
     local app=$1 target=$2 id found=0
-    for id in $(streams_of "$app"); do
-        pactl move-sink-input "$id" "$target"
+    for id in $(app_streams | jq -r --arg a "$app" '.[] | select(.properties["application.name"] == $a) | .index'); do
+        pactl "$MOVE" "$id" "$target"
         found=1
     done
-    [ "$found" = 1 ] || die "\"$app\" is not playing audio right now (see: audio-tap list)"
+    [ "$found" = 1 ] || die "\"$app\" has no audio stream here right now (see: audio-tap $SIDE list)"
 }
 
-# one line per application with a playback stream: name, process, and where it is going
+# one line per application: name, process, and which device it is using
 list_apps() {
-    local idx sinks
-    idx=$(sink_index)
-    sinks=$(pactl -f json list sinks)
-    pactl -f json list sink-inputs | jq -r --argjson tap "${idx:--1}" --argjson sinks "$sinks" '
-        ($sinks | map({key: (.index | tostring), value: .description}) | from_entries) as $name
-        | map(select(.properties["application.name"] != null))
+    local idx devices
+    idx=$(tap_index)
+    devices=$(pactl -f json list "$DEVICES")
+    app_streams | jq -r --argjson tap "${idx:--1}" --argjson devices "$devices" --arg field "$FIELD" '
+        ($devices | map({key: (.index | tostring), value: .description}) | from_entries) as $name
         | group_by(.properties["application.name"])[]
         | [ .[0].properties["application.name"],
             (.[0].properties["application.process.binary"] // "-"),
             (length | tostring),
-            (if all(.corked) then "paused" else "playing" end),
-            (map(if .sink == $tap then "tap" else ($name[.sink | tostring] // "?") end) | unique | join(", ")) ]
+            (if all(.corked) then "paused" else "active" end),
+            (map(if .[$field] == $tap then "tap" else ($name[.[$field] | tostring] // "?") end) | unique | join(", ")) ]
         | @tsv'
 }
 
-# application names only, for completion; "tap" limits them to those routed through the tap
+# application names only; "tap" limits them to those routed to the tap
 app_names() {
     local idx=-1 only=${1:-}
-    if [ "$only" = tap ]; then idx=$(sink_index); [ -n "$idx" ] || return 0; fi
-    pactl -f json list sink-inputs | jq -r --arg only "$only" --argjson tap "$idx" '
-        [.[] | select($only != "tap" or .sink == $tap) | .properties["application.name"] | select(. != null)]
-        | unique[]'
+    if [ "$only" = tap ]; then idx=$(tap_index); [ -n "$idx" ] || return 0; fi
+    app_streams | jq -r --arg only "$only" --arg field "$FIELD" --argjson tap "${idx:--1}" '
+        [.[] | select($only != "tap" or .[$field] == $tap) | .properties["application.name"]] | unique[]'
+}
+
+# unload every module whose arguments match, one pattern at a time, in the order given
+unload() {
+    local pattern m
+    for pattern in "$@"; do
+        for m in $(pactl list short modules | awk -F'\t' -v p="$pattern" '$3 ~ p {print $1}'); do
+            pactl unload-module "$m"
+        done
+    done
+}
+
+# The order matters. A feed must go before the device it is attached to, or it can grab another
+# device for a moment, which makes a burst of feedback.
+remove_tap() {
+    if [ "$SIDE" = out ]; then
+        unload "(^| )source=$OUT_SINK[.]monitor( |\$)" "(^| )sink_name=$OUT_SINK( |\$)"
+    else
+        unload "(^| )sink_name=$MIC_SOURCE( |\$)" "(^| )sink_name=$MIC_MIX( |\$)"
+    fi
+}
+
+load() { pactl load-module "$@" >/dev/null || { remove_tap; die "could not load $1"; }; }
+
+start_out() {
+    [ -z "${1:-}" ] || [ "$1" = --silent ] || die "unknown option $1"
+    [ -z "$(tap_index)" ] || die "already running"
+    load module-null-sink sink_name="$OUT_SINK" sink_properties=device.description=AudioTap
+    if [ "${1:-}" != --silent ]; then
+        # no sink= given, so the passthrough follows whatever the default output is
+        # source_dont_move: if the tap ever disappears, capture nothing instead of the speakers or mic
+        load module-loopback source="$OUT_SINK.monitor" source_dont_move=true latency_msec=30
+    fi
+    echo "output tap started"
+}
+
+# Joins two PipeWire ports directly. Unlike a stream, such a link is never moved to another
+# device: if either end disappears, the link just goes away.
+link() { pw-link "$1" "$2" || { remove_tap; die "could not connect $1 to $2"; }; }
+
+start_in() {
+    local voice= ports=()
+    [ -z "${1:-}" ] || [ "$1" = --no-voice ] || die "unknown option $1"
+    [ -z "$(tap_index)" ] || die "already running"
+    if [ "${1:-}" != --no-voice ]; then
+        voice=$(pactl get-default-source)
+        # a monitor or our own device here would feed audio back into itself
+        case $voice in
+        "" | audio_tap* | *.monitor)
+            die "the default input (${voice:-none}) is not a microphone; choose one, or use --no-voice"
+            ;;
+        esac
+    fi
+    if [ -n "$voice" ]; then
+        mapfile -t ports < <(pw-link -o | awk -v p="$voice:" 'index($0, p) == 1')
+        [ "${#ports[@]}" -gt 0 ] || die "found no audio ports on $voice"
+    fi
+    load module-null-sink sink_name="$MIC_MIX" sink_properties=device.description=AudioTapMicMix
+    # despite the module name, this media.class makes a virtual microphone
+    load module-null-sink media.class=Audio/Source/Virtual sink_name="$MIC_SOURCE" \
+        channel_map=front-left,front-right sink_properties=device.description=AudioTapMic
+    link "$MIC_MIX:monitor_FL" "$MIC_SOURCE:input_FL"
+    link "$MIC_MIX:monitor_FR" "$MIC_SOURCE:input_FR"
+    if [ -n "$voice" ]; then
+        # a mono microphone feeds both channels
+        link "${ports[0]}" "$MIC_SOURCE:input_FL"
+        link "${ports[1]:-${ports[0]}}" "$MIC_SOURCE:input_FR"
+        echo "input tap started, mixing in $voice"
+    else
+        echo "input tap started without your microphone"
+    fi
+}
+
+stop_tap() {
+    local idx id
+    idx=$(tap_index)
+    if [ -n "$idx" ]; then
+        # move applications back first so the audio server does not remember the tap as their device
+        for id in $(app_streams | jq -r --argjson d "$idx" --arg field "$FIELD" '.[] | select(.[$field] == $d) | .index'); do
+            pactl "$MOVE" "$id" "$DEFAULT_DEVICE"
+        done
+    fi
+    remove_tap
+    echo "$SIDE tap stopped"
+}
+
+side_command() {
+    local cmd=${1:-} apps secs file rc idx
+    [ "$#" = 0 ] || shift
+    case $cmd in
+    start)
+        "start_$SIDE" "$@"
+        ;;
+    list)
+        case ${1:-} in
+        --names) app_names; return ;;
+        --tapped) app_names tap; return ;;
+        "") ;;
+        *) die "unknown option $1" ;;
+        esac
+        apps=$(list_apps)
+        if [ -z "$apps" ]; then
+            echo "no applications have an audio stream on this side right now"
+        else
+            printf 'APP\tPROCESS\tSTREAMS\tSTATE\t%s\n%s\n' "$HEADING" "$apps" | column -t -s $'\t'
+            echo
+            echo "route one with: audio-tap $SIDE route \"APP\""
+        fi
+        ;;
+    route)
+        require_running
+        [ -n "${1:-}" ] || die "name an application: audio-tap $SIDE route APP (see: audio-tap $SIDE list)"
+        move_app "$1" "$TAP"
+        echo "routed $1 to the $SIDE tap"
+        ;;
+    unroute)
+        [ -n "${1:-}" ] || die "name an application: audio-tap $SIDE unroute APP (see: audio-tap $SIDE list)"
+        move_app "$1" "$DEFAULT_DEVICE"
+        echo "$1 is back on the default device"
+        ;;
+    play)
+        require_running
+        [ "$#" = 1 ] || die "give one sound file: audio-tap $SIDE play FILE"
+        [ -f "$1" ] && [ -r "$1" ] || die "cannot read file: $1"
+        # own client name and explicit volume: a volume the audio server remembers for plain paplay
+        # must not apply here. dont-reconnect: do not spill onto another device if the tap goes away.
+        paplay --client-name="audio-tap-$SIDE-play" --device="$PLAY_SINK" --volume=65536 \
+            --property=node.dont-reconnect=true -- "$1" || die "could not play $1"
+        ;;
+    sample)
+        require_running
+        secs=${1:-5}
+        [[ $secs =~ ^[0-9]+$ ]] && [ "$secs" -ge 1 ] && [ "$secs" -le 600 ] || die "seconds must be 1 to 600"
+        file=${2:-${XDG_RUNTIME_DIR:-/tmp}/audio-tap-$SIDE-$(date +%Y%m%d-%H%M%S).wav}
+        rc=0
+        # dont-reconnect: never fall back to recording another device if the tap goes away
+        timeout --signal=INT "$secs" parecord --client-name="audio-tap-$SIDE-sample" --device="$SAMPLE_FROM" \
+            --property=node.dont-reconnect=true --file-format=wav "$file" || rc=$?
+        # 124 means timeout ended the recording, which is the normal way out
+        [ "$rc" = 0 ] || [ "$rc" = 124 ] || die "recording failed (exit $rc)"
+        echo "saved $file"
+        ffmpeg -hide_banner -nostats -i "$file" -af volumedetect -f null - 2>&1 | grep -oE '(mean|max)_volume: .*'
+        ;;
+    status)
+        idx=$(tap_index)
+        if [ -z "$idx" ]; then
+            echo "not running"
+        else
+            echo "running"
+            app_streams | jq -r --argjson d "$idx" --arg field "$FIELD" \
+                '.[] | select(.[$field] == $d) | "routed: " + .properties["application.name"]'
+        fi
+        ;;
+    stop)
+        stop_tap
+        ;;
+    *)
+        usage
+        [ -z "$cmd" ] || exit 1
+        ;;
+    esac
 }
 
 bash_completion_script() {
     cat <<'COMPLETION'
 # bash completion for audio-tap
 _audio_tap() {
-    local cur=${COMP_WORDS[COMP_CWORD]} quote= typed name which=--names
+    local cur=${COMP_WORDS[COMP_CWORD]} quote= typed name which=--names flag
+    local side=${COMP_WORDS[1]-} cmd=${COMP_WORDS[2]-}
     COMPREPLY=()
     if ((COMP_CWORD == 1)); then
-        COMPREPLY=($(compgen -W "start list route unroute play sample status stop completion" -- "$cur"))
+        COMPREPLY=($(compgen -W "out in completion" -- "$cur"))
         return
     fi
-    case ${COMP_WORDS[1]} in
-    start)
-        ((COMP_CWORD == 2)) && COMPREPLY=($(compgen -W "--silent" -- "$cur"))
-        ;;
+    case $side in
+    out) flag=--silent ;;
+    in) flag=--no-voice ;;
     completion)
         ((COMP_CWORD == 2)) && COMPREPLY=($(compgen -W "bash" -- "$cur"))
+        return
+        ;;
+    *) return ;;
+    esac
+    if ((COMP_CWORD == 2)); then
+        COMPREPLY=($(compgen -W "start list route unroute play sample status stop" -- "$cur"))
+        return
+    fi
+    case $cmd in
+    start)
+        ((COMP_CWORD == 3)) && COMPREPLY=($(compgen -W "$flag" -- "$cur"))
         ;;
     play)
-        ((COMP_CWORD == 2)) && compopt -o default
-        ;;
-    sample)
-        # third word is the output file: use normal filename completion
         ((COMP_CWORD == 3)) && compopt -o default
         ;;
+    sample)
+        # the word after the seconds is the output file: use normal filename completion
+        ((COMP_CWORD == 4)) && compopt -o default
+        ;;
     route | unroute)
-        ((COMP_CWORD == 2)) || return
-        [[ ${COMP_WORDS[1]} == unroute ]] && which=--tapped
+        ((COMP_CWORD == 3)) || return
+        [[ $cmd == unroute ]] && which=--tapped
         case $cur in
         \"* | \'*) quote=${cur:0:1} typed=${cur:1} ;;
         *) typed=${cur//\\/} ;;
@@ -127,7 +324,7 @@ _audio_tap() {
             *) printf -v name '%q' "$name" ;;
             esac
             COMPREPLY+=("$name")
-        done < <("$1" list "$which" 2>/dev/null)
+        done < <("$1" "$side" list "$which" 2>/dev/null)
         ;;
     esac
 }
@@ -136,90 +333,17 @@ COMPLETION
 }
 
 case "${1:-}" in
-start)
-    [ -z "$(sink_index)" ] || die "already running"
-    [ -z "${2:-}" ] || [ "$2" = --silent ] || die "unknown option $2"
-    pactl load-module module-null-sink sink_name="$SINK" sink_properties=device.description=AudioTap >/dev/null
-    if [ "${2:-}" != --silent ]; then
-        # no sink= given, so the passthrough follows whatever the default output is
-        # source_dont_move: if the tap ever disappears, capture nothing instead of the speakers or mic
-        pactl load-module module-loopback source="$SINK.monitor" source_dont_move=true latency_msec=30 >/dev/null
-    fi
-    echo "tap started"
+out | in)
+    select_side "$1"
+    shift
+    side_command "$@"
     ;;
 completion)
     [ "${2:-}" = bash ] || die "only bash completion is available: audio-tap completion bash"
     bash_completion_script
     ;;
-list)
-    case "${2:-}" in
-    --names) app_names; exit ;;
-    --tapped) app_names tap; exit ;;
-    "") ;;
-    *) die "unknown option $2" ;;
-    esac
-    apps=$(list_apps)
-    if [ -z "$apps" ]; then
-        echo "no applications have an audio stream right now"
-    else
-        printf 'APP\tPROCESS\tSTREAMS\tSTATE\tOUTPUT\n%s\n' "$apps" | column -t -s $'\t'
-        echo
-        echo 'route one with: audio-tap route "APP"'
-    fi
-    ;;
-route)
-    [ -n "$(sink_index)" ] || die "not running, use: audio-tap start"
-    [ -n "${2:-}" ] || die "name an application: audio-tap route APP (see: audio-tap list)"
-    move_app "$2" "$SINK"
-    echo "routed $2 through the tap"
-    ;;
-unroute)
-    [ -n "${2:-}" ] || die "name an application: audio-tap unroute APP (see: audio-tap list)"
-    move_app "$2" @DEFAULT_SINK@
-    echo "$2 is back on the default output"
-    ;;
-play)
-    [ -n "$(sink_index)" ] || die "not running, use: audio-tap start"
-    [ "$#" = 2 ] || die "give one sound file: audio-tap play FILE"
-    [ -f "$2" ] && [ -r "$2" ] || die "cannot read file: $2"
-    # own client name and explicit volume: a volume the audio server remembers for plain paplay
-    # must not apply here. dont-reconnect: do not spill onto another output if the tap goes away.
-    paplay --client-name=audio-tap-play --device="$SINK" --volume=65536 \
-        --property=node.dont-reconnect=true -- "$2" || die "could not play $2"
-    ;;
-sample)
-    [ -n "$(sink_index)" ] || die "not running, use: audio-tap start"
-    secs=${2:-5}
-    [[ $secs =~ ^[0-9]+$ ]] && [ "$secs" -ge 1 ] && [ "$secs" -le 600 ] || die "seconds must be 1 to 600"
-    file=${3:-${XDG_RUNTIME_DIR:-/tmp}/audio-tap-$(date +%Y%m%d-%H%M%S).wav}
-    rc=0
-    # dont-reconnect: never fall back to recording the microphone if the tap goes away
-    timeout --signal=INT "$secs" parecord --device="$SINK.monitor" --property=node.dont-reconnect=true \
-        --file-format=wav "$file" || rc=$?
-    # 124 means timeout ended the recording, which is the normal way out
-    [ "$rc" = 0 ] || [ "$rc" = 124 ] || die "recording failed (exit $rc)"
-    echo "saved $file"
-    ffmpeg -hide_banner -nostats -i "$file" -af volumedetect -f null - 2>&1 | grep -oE '(mean|max)_volume: .*'
-    ;;
-status)
-    if [ -z "$(sink_index)" ]; then
-        echo "not running"
-    else
-        idx=$(sink_index)
-        echo "running"
-        pactl -f json list sink-inputs | jq -r --argjson s "$idx" '.[] | select(.sink == $s) | "routed: " + .properties["application.name"]'
-    fi
-    ;;
-stop)
-    idx=$(sink_index)
-    if [ -n "$idx" ]; then
-        # move streams back first so the audio server does not remember the tap as their output
-        for id in $(pactl -f json list sink-inputs | jq -r --argjson s "$idx" '.[] | select(.sink == $s) | .index'); do
-            pactl move-sink-input "$id" @DEFAULT_SINK@
-        done
-    fi
-    for m in $(modules); do pactl unload-module "$m"; done
-    echo "tap stopped"
+start | list | route | unroute | play | sample | status | stop)
+    die "commands are grouped now: use \"audio-tap out $1\" or \"audio-tap in $1\""
     ;;
 *)
     usage
