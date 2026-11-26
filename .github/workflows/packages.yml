@@ -1,0 +1,113 @@
+name: packages
+
+# Builds the release packages, then installs each one on the distribution it is meant for.
+# Containers have no sound hardware, so audio itself is not tested.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install rpmbuild
+        run: sudo apt-get update && sudo apt-get install -y rpm
+      - name: Build packages
+        run: packaging/build.sh
+      - name: Check that a second build is identical
+        run: |
+          cp dist/SHA256SUMS "$RUNNER_TEMP/first"
+          sleep 2
+          packaging/build.sh
+          diff "$RUNNER_TEMP/first" dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: dist/
+          if-no-files-found: error
+
+  deb:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:stable", "ubuntu:24.04", "ubuntu:26.04"]
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+      - name: Verify checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Install the .deb and its dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ./dist/*.deb
+      - name: Smoke test
+        run: packaging/smoke-test.sh
+
+  rpm:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: "fedora:latest"
+            install: dnf install -y ./dist/*.rpm
+          - image: "opensuse/tumbleweed:latest"
+            prepare: zypper --non-interactive install tar gzip diffutils
+            install: zypper --non-interactive install --allow-unsigned-rpm ./dist/*.rpm
+    container: ${{ matrix.image }}
+    steps:
+      - name: Prepare the container
+        if: matrix.prepare
+        run: ${{ matrix.prepare }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+      - name: Verify checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Install the .rpm and its dependencies
+        run: ${{ matrix.install }}
+      - name: Smoke test
+        run: packaging/smoke-test.sh
+
+  arch:
+    needs: build
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed base-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: dist
+      - name: Verify checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Build with makepkg
+        # makepkg refuses to run as root. The tarball placed beside PKGBUILD is used instead of
+        # downloading the release, and is still checked against the checksum in PKGBUILD.
+        run: |
+          useradd -m builder
+          install -d -o builder /tmp/pkg
+          install -o builder -m 644 dist/PKGBUILD dist/*.tar.gz /tmp/pkg/
+          su builder -c 'cd /tmp/pkg && makepkg --nodeps'
+      - name: Install the package and its dependencies
+        run: pacman -U --noconfirm /tmp/pkg/*.pkg.tar.*
+      - name: Smoke test
+        run: packaging/smoke-test.sh
